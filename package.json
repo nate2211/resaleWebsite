@@ -1,6 +1,6 @@
 {
   "name": "resalemasterlab",
-  "version": "1.12.0",
+  "version": "1.17.0",
   "private": true,
   "engines": {
     "node": ">=22.13.0"
@@ -13,7 +13,7 @@
     "build:windows": "node scripts/validate-vinext-entry.mjs && vinext build && node scripts/prepare-static-build.mjs",
     "start": "vinext start",
     "start:windows": "vinext start",
-    "test": "node --test tests/frontend-*.test.mjs tests/production-tools-v13.test.mjs tests/engagement-fixtures.test.mjs tests/watch-monitor.test.mjs tests/vinext-entry-validation.test.mjs tests/vinext-root-routing.test.mjs",
+    "test": "node --test tests/frontend-*.test.mjs tests/production-tools-v13.test.mjs tests/engagement-fixtures.test.mjs tests/watch-monitor.test.mjs tests/vinext-entry-validation.test.mjs tests/vinext-root-routing.test.mjs tests/market-browse-v27.test.mjs tests/market-proxy-v32.test.mjs",
     "test:full": "npm run lint && npm run build:verified && npm test",
     "validate:artifact": "node scripts/validate-vinext-build.mjs",
     "lint": "eslint . --ignore-pattern dist --ignore-pattern .next",
@@ -30,7 +30,8 @@
     "validate:vinext-entry": "node scripts/validate-vinext-entry.mjs",
     "deploy:verified": "npm test && npm run seo:validate && npm run deploy && node scripts/check-production.mjs",
     "check:production": "node scripts/check-production.mjs",
-    "validate:frontend": "node --test tests/frontend-*.test.mjs"
+    "validate:frontend": "node --test tests/frontend-*.test.mjs",
+    "test:browse": "node --test tests/market-browse-v27.test.mjs tests/frontend-depop-continuation-v30.test.mjs tests/market-proxy-v32.test.mjs"
   },
   "dependencies": {
     "@huggingface/transformers": "^4.2.0",
@@ -56,5 +57,5 @@
     "wrangler": "4.92.0"
   },
   "type": "module",
-  "description": "ResaleMasterLab with live Depop search-card parsing, quality-ranked current Grailed results, bounded 40-item pagination, sold-comparison support, and ZenMarket multi-store recovery."
+  "description": "ResaleMasterLab V32: ScrapeWebsite marketplace proxy gateway"
 }

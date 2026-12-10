@@ -24,7 +24,7 @@ const APPAREL_PATTERNS: { type: ApparelType; pattern: RegExp }[] = [
   { type: "Hoodies", pattern: /\b(?:hoodie|hooded sweatshirt|hooded top|pullover hood|zip[- ]?up hood)\b/i },
   { type: "Sweatshirts", pattern: /\b(?:sweatshirt|sweat shirt|crewneck|crew neck|quarter[- ]?zip|half[- ]?zip)\b/i },
   { type: "Long Sleeve T-Shirts", pattern: /\b(?:long[- ]?sleeve(?:d)?(?: t[- ]?shirt| tee)?|l\/s tee|ls tee)\b/i },
-  { type: "T-Shirts", pattern: /\b(?:t[- ]?shirt|tee|tee shirt|graphic tee|boxy tee|short[- ]?sleeve tee)\b/i },
+  { type: "T-Shirts", pattern: /\b(?:t[- ]?shirts?|tees?|tee shirts?|graphic tee|boxy tee|short[- ]?sleeve tee)\b/i },
   { type: "Sweaters & Knitwear", pattern: /\b(?:sweater|knitwear|knit|cardigan|jumper|mohair|pullover)\b/i },
   { type: "Polos", pattern: /\b(?:polo(?: shirt)?|rugby shirt)\b/i },
   { type: "Tank Tops", pattern: /\b(?:tank top|sleeveless top|singlet|vest top)\b/i },
@@ -45,7 +45,16 @@ export function inferApparelType(...values: unknown[]): ApparelType | undefined 
     .join(" ")
     .replace(/[_/]+/g, " ");
   if (!haystack) return undefined;
-  return APPAREL_PATTERNS.find(({ pattern }) => pattern.test(haystack))?.type;
+  const english = APPAREL_PATTERNS.find(({ pattern }) => pattern.test(haystack))?.type;
+  if (english) return english;
+  const local: [ApparelType, RegExp][] = [
+    ["Long Sleeve T-Shirts", /長袖.{0,5}[TＴ]シャツ/], ["T-Shirts", /[TＴ]シャツ|티셔츠/],
+    ["Hoodies", /パーカー|후드티/], ["Sweatshirts", /スウェット|トレーナー|맨투맨/],
+    ["Jackets & Coats", /ジャケット|コート|ブルゾン|재킷|자켓/], ["Sweaters & Knitwear", /ニット|セーター|カーディガン/],
+    ["Shirts & Button-Ups", /シャツ|셔츠/], ["Jeans", /ジーンズ|デニムパンツ/], ["Pants", /パンツ|ズボン/],
+    ["Shoes", /スニーカー|シューズ/], ["Bags", /バッグ/],
+  ];
+  return local.find(([, pattern]) => pattern.test(haystack))?.[0];
 }
 
 export function apparelSearchTerm(filter: ApparelFilter | string) {

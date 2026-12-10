@@ -3,8 +3,10 @@ export const runtime = "edge";
 export async function GET() {
   return Response.json({
     ok: true,
+    release: "v32-scrapewebsite-marketplace-proxy",
+    marketSearch: { endpoint: "/api/market-search", version: "3.2.0", upstream: "https://scrapewebsite.pages.dev/api/marketplace-proxy", serverParsing: true, browserBridgeRequired: false },
     revision: "live-source-ranking-v26",
-    marketplaceRequests: "frontend-api-depop-live-page-priority",
+    marketplaceRequests: "scrapewebsite-proxy-for-main-browse",
     grailedSearch: "quality-ranked-current-index-and-product-page-parser",
     grailedCardValidation: "canonical-url-positive-price-real-listing-photo",
     grailedImagePolicy: "prd-listing-only-no-measurement-misc-placeholder",
@@ -17,7 +19,7 @@ export async function GET() {
     navigation: "complete-sticky-responsive-menu",
     marketplaceBatchSize: { standard: 3, allMarkets: 2 },
     marketplaceRelayConcurrency: 3,
-    depopDiscovery: "official-search-html-first-then-api-reader-index",
+    depopDiscovery: "public-search-partitions-or-authorized-provider-cursor",
     mercariJapanDiscovery: "zenmarket-mercari-store-27-catalog-and-page-sources",
     zenMarketDiscovery: {
       mercariJapan: "store-27-catalog-plus-mercari-and-cross-site-pages",

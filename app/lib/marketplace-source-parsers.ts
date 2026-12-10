@@ -187,6 +187,59 @@ function depopSize(lines: string[]) {
   return lines.find((line) => sizePattern.test(line)) || "Unknown";
 }
 
+/** Public search payload, including React's serialized infinite-query state. */
+export function parseDepopSearchState(source: string) {
+  const roots: unknown[] = [];
+  try { roots.push(JSON.parse(source)); } catch { /* HTML */ }
+  const flight: string[] = [];
+  for (const match of source.matchAll(/self\.__next_f\.push\(\[1,\s*("(?:\\.|[^"\\])*")\s*\]\)/g)) {
+    try { flight.push(JSON.parse(match[1])); } catch { /* incomplete chunk */ }
+  }
+  for (const line of flight.join("").split("\n")) {
+    const colon = line.indexOf(":");
+    if (colon < 0 || !line.includes('"page_info"')) continue;
+    try { roots.push(JSON.parse(line.slice(colon + 1))); } catch { /* non-JSON flight frame */ }
+  }
+  const records = new Map<string, DepopReaderRecord & { condition?: string; category?: string }>();
+  let hasMore: boolean | undefined;
+  let nextCursor: string | undefined;
+  let totalResults: number | undefined;
+  const queue = [...roots];
+  for (let i = 0; i < queue.length && i < 30000; i++) {
+    const node = queue[i];
+    if (!node || typeof node !== "object") continue;
+    if (Array.isArray(node)) { queue.push(...node); continue; }
+    const obj = node as Record<string, any>;
+    const info = obj.page_info || obj.meta;
+    const items = obj.objects || obj.products;
+    if (info && Array.isArray(items) && (typeof info.has_more === "boolean" || typeof info.hasMore === "boolean")) {
+      hasMore = info.has_more ?? info.hasMore;
+      nextCursor = typeof (info.last ?? info.cursor) === "string" ? info.last ?? info.cursor : undefined;
+      const total = Number(obj.meta?.total_count);
+      if (Number.isFinite(total)) totalResults = total;
+      for (const product of items) {
+        if (!product || typeof product !== "object") continue;
+        if (product.active_status && product.active_status !== "active") continue;
+        if (product.status && product.status !== "STATUS_ONSALE") continue;
+        const url = canonicalDepopUrl(`/products/${String(product.slug || "")}/`);
+        const pricing = product.pricing;
+        const headline = pricing?.display_price?.headline_price;
+        const amount = Number(headline?.amount ?? pricing?.current_price?.price_breakdown?.price?.amount);
+        const currency = headline?.currency ?? pricing?.currency;
+        const image = product.preview?.formats?.P0?.url ?? product.pictures?.[0]?.formats?.P0?.url ?? "";
+        const description = String(product.description || "");
+        const title = cleanText(description.split(/\r?\n/).find(line => line.trim()) || String(product.title || "")).slice(0, 320);
+        const category = String(product.attributes?.product_type || product.category_name || "").replace(/_/g, " ");
+        if (!url || !title || currency !== "USD" || !Number.isFinite(amount) || amount <= 0 || !isDepopListingImageUrl(image)) continue;
+        records.set(url, { url, title, brand: cleanText(String(product.brand_name || "Unspecified")), size: String(product.sizes?.[0]?.name || product.sizes?.[0]?.variant || "Unknown"), price: amount, currency: "USD", image, description: cleanText(description).slice(0, 1200), condition: String(product.attributes?.condition || "Check listing").replace(/_/g, " "), category });
+      }
+      continue;
+    }
+    queue.push(...Object.values(obj));
+  }
+  return { records: [...records.values()], hasMore, nextCursor, totalResults };
+}
+
 /** Parse the server-rendered cards on a normal Depop /search/ page. */
 export function parseDepopSearchPageSource(source: string, pageUrl = "https://www.depop.com/search/"): DepopReaderRecord[] {
   const text = source.replace(/\r\n?/g, "\n")
@@ -216,7 +269,7 @@ export function parseDepopSearchPageSource(source: string, pageUrl = "https://ww
     const prices = [...block.matchAll(/(?:USD|US\$|\$)\s*([\d,.]+)/gi)]
       .map((priceMatch) => Number.parseFloat(priceMatch[1].replaceAll(",", "")))
       .filter((value) => Number.isFinite(value) && value > 0);
-    const price = prices.at(-1) || 0;
+    const price = /data-product-card-price/.test(block) ? prices[0] || 0 : prices.at(-1) || 0;
     const brand = cleanText(block.match(/class=["'][^"']*brandName[^"']*["'][^>]*>([^<]{1,120})</i)?.[1] || "Unspecified");
     const size = cleanText(block.match(/class=["'][^"']*sizeAttributeText[^"']*["'][^>]*>([^<]{1,80})</i)?.[1] || "Unknown");
     if (!isDepopListingImageUrl(image) || price <= 0

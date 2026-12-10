@@ -1,0 +1,7 @@
+# Optional ResaleMasterLab V32 client patch
+
+Apply after deploying ScrapeWebsite's V34 direct-Mercari proxy. This patch is based on the supplied V32 project. Merge or replace the three source files only if your local versions are unchanged from V32; preserve any subsequent custom edits. Do not change the gateway endpoint, wire version, or your working deployment script.
+
+Changes: `app/lib/analysis.ts` switches Mercari browse/home links to jp.mercari.com; `app/lib/market-browse.ts` makes existing browse limits configurable (default 20 pages / 600 products unchanged); `app/page.tsx` sets Mercari-only limits to 90 pages and 10,800 seen products per search variant. The existing server endpoint sends the most recent 1,200 identities and the UI continues to deduplicate the full accumulated list. The latest-round view is unchanged. For very large results performance may degrade; no full catalog guarantee is made. Old sold-comparable and proxy purchasing functionality is otherwise retained.
+
+Copy into the ResaleMasterLab project, not ScrapeWebsite. Run `node --test tests/market-browse-v27.test.mjs` (9/9 passed in a V32 source tree, including standalone TypeScript compilation and 840 synthetic unique cards), then `npm run build:verified` and use your existing successful deployment command, e.g. `npx wrangler deploy --config dist/server/wrangler.json`. Full application compilation and browser runtime were not verified in this environment.

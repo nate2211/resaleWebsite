@@ -1269,9 +1269,9 @@ select {
 
 .browse-search {
   display: grid;
-  grid-template-columns: minmax(280px, 1.25fr) minmax(150px, 0.45fr) auto;
+  grid-template-columns: minmax(210px, 1.25fr) minmax(140px, 0.55fr) minmax(155px, 0.65fr) auto;
   align-items: center;
-  gap: 28px;
+  gap: 14px;
   margin-bottom: 16px;
   padding: 18px;
 }
@@ -5736,3 +5736,10 @@ body {
   }
 }
 
+
+/* V28: distinguish new marketplace pages from previously loaded cards. */
+.browse-round-controls { display: grid; gap: .65rem; margin: 0 0 1rem; }
+.browse-round-buttons { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+.browse-round-buttons button[aria-pressed="true"] { outline: 2px solid currentColor; outline-offset: 2px; font-weight: 700; }
+.browse-round-notice { margin: 0; font-size: .875rem; line-height: 1.5; }
+.live-results-panel .panel-heading { scroll-margin-top: 5rem; }

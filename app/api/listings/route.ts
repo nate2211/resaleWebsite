@@ -1,7 +1,7 @@
 export const runtime = "edge";
 export const dynamic = "force-dynamic";
 
-const WORKER_REVISION = "depop-live-page-priority-v26";
+const WORKER_REVISION = "depop-server-continuation-v30";
 const MAX_BODY_BYTES = 5_500_000;
 const UPSTREAM_TIMEOUT_MS = 15_000;
 const DEPOP_ORIGIN_TIMEOUT_MS = 9_000;
@@ -31,6 +31,7 @@ const ALLOWED_MARKETPLACE_HOSTS = [
 
 type RecoveryTransport =
   | "official"
+  | "depop-authorized-feed"
   | "depop-api"
   | "depop-reader"
   | "depop-index"
@@ -299,7 +300,7 @@ function canonicalDepopProduct(value: string) {
 
 function depopSearchApiUrls(sourceUrl: URL) {
   const term = depopSearchTerm(sourceUrl);
-  if (!term) return [];
+  if (!term || Number(sourceUrl.searchParams.get("page") || "1") > 1) return [];
   const query = new URLSearchParams({
     what: term,
     itemsPerPage: "24",
@@ -564,7 +565,7 @@ async function readerDepopResponse(sourceUrl: URL, requestSignal: AbortSignal) {
 }
 
 async function indexDepopResponse(sourceUrl: URL, requestSignal: AbortSignal) {
-  if (isDepopProductUrl(sourceUrl)) throw new Error("Index recovery is not used for one product page.");
+  if (isDepopProductUrl(sourceUrl) || Number(sourceUrl.searchParams.get("page") || "1") > 1) throw new Error("Index recovery is only used for the first search page.");
   const indexed = await fetchIndexedDepopLinks(sourceUrl, requestSignal);
   return relayResponse(indexed.body, {
     finalUrl: sourceUrl,
@@ -618,6 +619,36 @@ async function relayDepop(sourceUrl: URL, request: Request) {
   }
 }
 
+// Optional authorized data feed. Never expose its key to browser code, and
+// never send a cursor from the HTML search to a different pagination provider.
+function authorizedDepopKey() {
+  return (globalThis as typeof globalThis & { process?: { env?: Record<string, string | undefined> } }).process?.env?.RML_DEPOP_AUTHORIZED_API_KEY?.trim() || "";
+}
+
+async function authorizedDepopResponse(sourceUrl: URL, cursor: string | null, key: string, request: Request) {
+  const term = depopSearchTerm(sourceUrl).trim();
+  if (!term || term.length > 160 || (cursor && cursor.length > 2048)) return errorJson("Invalid Depop query or continuation cursor.", 400);
+  const url = new URL("https://api.api.sh/depop/v1/search");
+  url.searchParams.set("q", term);
+  url.searchParams.set("country", "us");
+  url.searchParams.set("limit", "24");
+  if (cursor) url.searchParams.set("cursor", cursor);
+  try {
+    const response = await timedFetch(url.toString(), 24000, request.signal, {
+      method: "GET", redirect: "error", cache: "no-store", headers: { accept: "application/json", "x-api-key": key },
+    });
+    if (!response.ok) return errorJson(`Authorized Depop feed HTTP ${response.status}; retry later or check the feed configuration.`, 502);
+    const { body, truncated } = await readLimitedText(response);
+    const data = JSON.parse(body) as { items?: unknown; next_cursor?: unknown; total?: unknown; success?: boolean };
+    if (truncated || data.success === false || !Array.isArray(data.items) || !(data.next_cursor === null || typeof data.next_cursor === "string" && data.next_cursor.length > 0 && data.next_cursor.length <= 2048)) {
+      return errorJson("Authorized Depop feed returned an invalid or incomplete pagination response.", 502);
+    }
+    return relayResponse(JSON.stringify({ items: data.items, next_cursor: data.next_cursor, total: data.total }), {
+      finalUrl: sourceUrl, contentType: "application/json; charset=utf-8", upstreamStatus: 200, recovery: "depop-authorized-feed",
+    });
+  } catch { return errorJson("Authorized Depop feed unavailable; the current cursor can be retried.", 502); }
+}
+
 async function relay(request: Request) {
   const requestUrl = new URL(request.url);
   let source = requestUrl.searchParams.get("source") || depopSourceFromRequest(requestUrl);
@@ -642,7 +673,27 @@ async function relay(request: Request) {
     return errorJson(error instanceof Error ? error.message : "Marketplace URL rejected.", 400);
   }
 
-  if (isDepopUrl(sourceUrl)) return relayDepop(sourceUrl, request);
+  if (isDepopUrl(sourceUrl)) {
+    const search = sourceUrl.hostname === "www.depop.com" && sourceUrl.pathname === "/search/";
+    const mode = requestUrl.searchParams.get("rml_depop");
+    if (search && (mode === "start" || mode === "provider")) {
+      const key = authorizedDepopKey();
+      if (key) return authorizedDepopResponse(sourceUrl, mode === "provider" ? requestUrl.searchParams.get("cursor") : null, key, request);
+      if (mode === "provider") return errorJson("Authorized Depop continuation is not configured.", 503);
+    }
+    // Filtered discovery is a different public search, not a numbered page.
+    // Do not fall back to an unfiltered catalog/index or a challenge recovery.
+    if (search && mode === "discovery") {
+      try {
+        const { response, url } = await fetchMarketplacePage(sourceUrl, request.signal, DEPOP_ORIGIN_TIMEOUT_MS);
+        const { body, truncated } = await readLimitedText(response);
+        if (!response.ok || truncated || depopChallenge(response.status, body) || !body.trim()) throw new Error("Unreadable filtered search.");
+        return relayResponse(body, { finalUrl: url, contentType: response.headers.get("content-type") || "text/html", upstreamStatus: response.status, recovery: "official" });
+      }
+      catch { return errorJson("Filtered Depop search unavailable. Retry the same search later.", 502); }
+    }
+    return relayDepop(sourceUrl, request);
+  }
 
   try {
     const { response, url } = await fetchMarketplacePage(sourceUrl, request.signal);

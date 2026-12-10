@@ -32,10 +32,10 @@ const CONFIG: Record<SupportedMarketplace, MarketConfig> = {
     storeId: 27,
     endpointNames: ["mercari.aspx/getProducts", "mercari.aspx/GetProducts"],
     sort: "sort=new&order=desc",
-    directSearch: (query, page) => [
+    directSearch: (query, page) => page === 1 ? [
       `https://jp.mercari.com/en/search?keyword=${encodeURIComponent(query)}`,
       `https://jp.mercari.com/search?keyword=${encodeURIComponent(query)}`,
-    ],
+    ] : [],
   },
   "JDirectItems Auction": {
     page: "yahoo.aspx",

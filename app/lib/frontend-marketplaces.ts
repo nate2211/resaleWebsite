@@ -1,5 +1,3 @@
-"use client";
-
 import {
   MARKETPLACE_INFO,
   MARKETPLACES,
@@ -10,6 +8,7 @@ import {
   normalizePublicListingRecord,
   priceFromPublicText,
 } from "./public-listing-record";
+import { listingIdentity } from "./market-browse";
 import { inferApparelType } from "./apparel";
 import { parseZenMarketPageSource, zenMarketCanonicalUrl, zenMarketCatalogRecords } from "./zenmarket-source-parsers";
 import {
@@ -21,6 +20,7 @@ import {
   parseDepopProductPageSource,
   parseDepopReaderMarkdown,
   parseDepopSearchPageSource,
+  parseDepopSearchState,
   parseGrailedProductPageSource,
   parseGrailedPublicConfig,
   type GrailedPublicConfig,
@@ -34,6 +34,8 @@ export type FrontendMarketplaceResult = {
   listings: Partial<Listing>[];
   hasMore: boolean;
   totalResults?: number;
+  nextCursor?: string;
+  retryable?: boolean;
   diagnostics: {
     transport: string[];
     attemptedUrls: string[];
@@ -59,6 +61,7 @@ type TextResponse = {
   contentType: string;
   text: string;
   transport: "frontend-api" | "grailed-algolia" | "direct" | "reader";
+  recoveryTransport?: string;
 };
 
 const MAX_RESPONSE_CHARS = 5_500_000;
@@ -229,7 +232,8 @@ function mergeAbortSignals(primary: AbortSignal | undefined, timeoutMs: number) 
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   const onAbort = () => controller.abort();
-  primary?.addEventListener("abort", onAbort, { once: true });
+  if (primary?.aborted) controller.abort();
+  else primary?.addEventListener("abort", onAbort, { once: true });
   return {
     signal: controller.signal,
     cleanup() {
@@ -240,7 +244,7 @@ function mergeAbortSignals(primary: AbortSignal | undefined, timeoutMs: number) 
 }
 
 
-async function frontendApiFetchText(url: string, signal?: AbortSignal): Promise<TextResponse> {
+async function frontendApiFetchText(url: string, signal?: AbortSignal, depop?: { mode: "start" | "provider" | "discovery"; cursor?: string }): Promise<TextResponse> {
   return withMarketplaceRelaySlot(async () => {
     let timeoutMs = DIRECT_TIMEOUT_MS + 5_000;
     try {
@@ -251,7 +255,7 @@ async function frontendApiFetchText(url: string, signal?: AbortSignal): Promise<
     } catch { /* URL validation happens in the API route. */ }
     const merged = mergeAbortSignals(signal, timeoutMs);
     try {
-    const response = await fetch(`/api/listings?source=${encodeURIComponent(url)}`, {
+    const response = await fetch(`/api/listings?source=${encodeURIComponent(url)}${depop ? `&${new URLSearchParams({ rml_depop: depop.mode, ...(depop.cursor ? { cursor: depop.cursor } : {}) })}` : ""}`, {
       method: "GET",
       credentials: "same-origin",
       cache: "no-store",
@@ -279,6 +283,7 @@ async function frontendApiFetchText(url: string, signal?: AbortSignal): Promise<
         || response.headers.get("content-type") || "",
       text,
       transport: recoveryTransport === "depop-reader" ? "reader" : "frontend-api",
+      recoveryTransport,
     };
     } finally {
       merged.cleanup();
@@ -348,7 +353,7 @@ function grailedSearchMeta(text: string) {
     const total = payload.totalIsValidatedFloor === true
       ? Math.max(0, Number(payload.nbHits) || 0)
       : page * pageSize + hits;
-    const hasMore = typeof payload.hasMore === "boolean" ? payload.hasMore : hits > 0 && page + 1 < nbPages;
+    const hasMore = typeof payload.hasMore === "boolean" ? payload.hasMore : page + 1 < nbPages;
     return { total, hits, candidates, page, nbPages, pageSize, hasMore, partial: payload.partial === true };
   } catch {
     return { total: 0, hits: 0, candidates: 0, page: 0, nbPages: 0, pageSize: MARKETPLACE_PAGE_SIZE, hasMore: false, partial: true };
@@ -615,6 +620,16 @@ function marketplaceRecordWithUrl(
   assignAlias("itemCode", ["ItemCode", "ProductCode", "AuctionId", "WatchCode"]);
   assignAlias("imageUrl", ["PreviewImageUrl", "ImageUrl", "ImageURL", "ThumbnailUrl", "ItemImage"]);
   assignAlias("description", ["Description", "ItemDescription", "StoreName"]);
+  if (marketplace === "Poshmark") {
+    assignAlias("image", ["cover_shot", "coverShot", "picture"]);
+    assignAlias("price", ["listing_price", "price_amount", "priceAmount"]);
+    assignAlias("size", ["size_name", "sizeName"]);
+  }
+  if (marketplace === "Bunjang") {
+    assignAlias("title", ["productName", "name", "product_name"]);
+    assignAlias("itemCode", ["pid", "productId", "product_id"]);
+    assignAlias("image", ["imageUrl", "productImage", "product_image", "image_url"]);
+  }
   assignAlias("storeId", ["StoreId", "StoreID", "ShopId"]);
   assignAlias("storeName", ["StoreName", "Marketplace", "Source"]);
   const priceControl = recordText(record, ["PriceTextControl", "priceTextControl", "PriceHtml", "priceHtml"]);
@@ -672,7 +687,11 @@ function marketplaceRecordWithUrl(
   const storeName = recordText(enriched, ["storeName", "StoreName", "store_name", "store", "source", "marketplace"]);
   if (!id) return enriched;
 
-  if (marketplace === "Grailed") {
+  if (marketplace === "Poshmark" && /^[a-f0-9]{24}$/i.test(id) && recordText(enriched, ["title", "name"])) {
+    enriched.url = `https://poshmark.com/listing/${id}`;
+  } else if (marketplace === "Bunjang" && /^\d+$/.test(id) && recordText(enriched, ["title", "name", "productName"])) {
+    enriched.url = `https://globalbunjang.com/product/${id}`;
+  } else if (marketplace === "Grailed") {
     if (!isGrailedListingRecord(enriched)) return enriched;
     const slug = recordText(enriched, ["slug"]);
     enriched.url = `/listings/${id}${slug ? `-${slug.replace(new RegExp(`^${id}-?`), "")}` : ""}`;
@@ -692,7 +711,7 @@ function marketplaceRecordWithUrl(
   return enriched;
 }
 
-function canonicalListingUrl(value: string, marketplace: Marketplace, base: string) {
+export function canonicalListingUrl(value: string, marketplace: Marketplace, base: string) {
   const absolute = absoluteUrl(value, base);
   if (!absolute) return "";
   try {
@@ -770,7 +789,7 @@ function marketplaceImage(value: string, marketplace: Marketplace, base: string)
   }
 }
 
-function partialFromRecord(record: Record<string, unknown>, marketplace: Marketplace, base: string) {
+export function partialFromRecord(record: Record<string, unknown>, marketplace: Marketplace, base: string) {
   if (marketplace === "Grailed" && !isGrailedListingRecord(record)) return null;
   const enriched = marketplaceRecordWithUrl(record, marketplace);
   const normalized = normalizePublicListingRecord(enriched, marketplace, base);
@@ -1234,6 +1253,8 @@ function parseResponse(response: TextResponse, marketplace: Marketplace) {
     .replaceAll("\/", "/").replaceAll("&amp;", "&");
   const output: Partial<Listing>[] = [];
   if (marketplace === "Depop") {
+    const state = parseDepopSearchState(source);
+    if (state.records.length) return state.records.map(record => partialFromRecord(record as unknown as Record<string, unknown>, "Depop", response.url)).filter(Boolean) as Partial<Listing>[];
     output.push(...parseDepopSearchPageSource(source, response.url)
       .map((record) => partialFromRecord(record as unknown as Record<string, unknown>, "Depop", response.url))
       .filter(Boolean) as Partial<Listing>[]);
@@ -1290,10 +1311,90 @@ function parseResponse(response: TextResponse, marketplace: Marketplace) {
   return marketplace === "Grailed" ? output.filter(isCompleteGrailedListing) : output;
 }
 
+/** Server-safe parsing: never executes third-party scripts, never associates a
+ * price or image with an unrelated nearby product link. */
+export function parseServerMarketplaceSource(source: string, marketplace: Marketplace, base: string): Partial<Listing>[] {
+  if (!source.trim()) return [];
+  const output: Partial<Listing>[] = [];
+  if (marketplace === "Depop") {
+    const state = parseDepopSearchState(source);
+    const records = state.records.length ? state.records : parseDepopSearchPageSource(source, base);
+    return dedupeListings(records.map(record => partialFromRecord(record as unknown as Record<string, unknown>, marketplace, base)).filter((item): item is NonNullable<typeof item> => Boolean(item) && isCompleteDepopListing(item!)), 120);
+  }
+  const zen = ["Mercari Japan", "JDirectItems Auction", "Rakuten", "Rakuten Rakuma"].includes(marketplace);
+  const fromPayload = (payload: unknown) => {
+    if (zen && new URL(base).hostname === "zenmarket.jp") output.push(...zenMarketCatalogRecords(payload, marketplace as "Mercari Japan" | "JDirectItems Auction" | "Rakuten" | "Rakuten Rakuma").map(record => partialFromRecord(record, marketplace, base)).filter((item): item is NonNullable<typeof item> => Boolean(item)));
+    else walkJson(payload, record => {
+      if (record.sold === true || record.isSold === true || /^(sold|sold_out|reserved|not_for_sale|status_sold)$/i.test(String(record.status || record.inventory_status || ""))) return;
+      const item = partialFromRecord(record, marketplace, base); if (item) output.push(item);
+    });
+  };
+  try { fromPayload(JSON.parse(source)); } catch { /* HTML */ }
+  for (const script of source.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)) {
+    if (script[1].length > 2_000_000) continue;
+    if (!/(?:__next_f|__INITIAL_STATE__|__APOLLO_STATE__|itemListElement|itemCode|product|listing|item\.rakuten)/i.test(script[1])) continue;
+    for (const payload of jsonPayloadsFromScript(script[1])) fromPayload(payload);
+  }
+  if (zen && new URL(base).hostname === "zenmarket.jp") output.push(...parseZenMarketPageSource(source, marketplace as "Mercari Japan" | "JDirectItems Auction" | "Rakuten" | "Rakuten Rakuma", base).map(record => partialFromRecord(record, marketplace, base)).filter((item): item is NonNullable<typeof item> => Boolean(item)));
+  if (marketplace === "Grailed") {
+    const record = parseGrailedProductPageSource(source, base);
+    if (record) { const item = partialFromRecord(record, marketplace, base); if (item) output.push(item); }
+  }
+  // Public cards where the image, title and price belong to the same anchor or
+  // single-product container. Do not use the legacy nearest-image heuristic.
+  const attr = (tag: string, name: string) => tag.match(new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i"))?.slice(1).find(v => v !== undefined) || "";
+  const clean = (text: string) => text.replace(/<[^>]*>/g, " ").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#(?:39|x27);/gi, "'").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim();
+  const cardSource = source.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, "").replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, "");
+  // Collect explicitly card-like containers, balancing nested divs so sibling
+  // prices can be recovered on Poshmark/Bunjang without crossing listing IDs.
+  const ranges: Array<{start:number;end:number}> = [];
+  const stack: Array<{tag:string;start:number;candidate:boolean}> = [];
+  let scanned = 0;
+  for (const token of cardSource.matchAll(/<\/?(?:div|li|article)\b[^>]*>/gi)) {
+    if (++scanned > 60000) break;
+    const tag = token[0].match(/^<\/?(div|li|article)/i)?.[1].toLowerCase();
+    if (!tag) continue;
+    const start = token.index || 0;
+    if (!token[0].startsWith("</")) {
+      const candidate = tag !== "div" || /(?:class|data-testid)\s*=\s*["'][^"']*(?:card|tile|listing|product|item)[^"']*["']/i.test(token[0]);
+      stack.push({tag,start,candidate});
+    } else {
+      let at=stack.length-1;while(at>=0&&stack[at].tag!==tag)at--;
+      if (at < 0) continue;
+      const entry = stack[at];stack.length=at;
+      const end=start+token[0].length;
+      if(entry.candidate&&end-entry.start<=20000&&ranges.length<8000)ranges.push({start:entry.start,end});
+    }
+  }
+  let anchorCount=0;
+  for (const chunk of cardSource.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi)) {
+    if(++anchorCount>2500)break;
+    const url = canonicalListingUrl(attr(chunk[1], "href"), marketplace, base);
+    if (!url) continue;
+    let card = chunk[2];
+    // Choose the smallest complete container holding exactly this listing.
+    const position=chunk.index||0;
+    for(const range of ranges.filter(r=>r.start<position&&r.end>=position+chunk[0].length).sort((a,b)=>(a.end-a.start)-(b.end-b.start)).slice(0,8)){
+      const candidate=cardSource.slice(range.start,range.end);
+      const ids=new Set([...candidate.matchAll(/<a\b([^>]*)>/gi)].map(a=>canonicalListingUrl(attr(a[1],"href"),marketplace,base)).filter(Boolean).map(v=>listingIdentity({marketplace,url:v})));
+      if(ids.size!==1||!ids.has(listingIdentity({marketplace,url})))continue;
+      if(/<img\b/i.test(candidate)&&priceFromPublicText(clean(candidate)).amount){card=candidate;break;}
+    }
+    const imgs = [...card.matchAll(/<img\b([^>]*)>/gi)];
+    const photo = imgs.map(m => ({ tag:m[1], url: marketplaceImage(attr(m[1], "data-src") || attr(m[1], "src") || attr(m[1], "srcset").split(/[ ,]/)[0], marketplace, base) })).find(m => m.url);
+    const title = clean(attr(chunk[1], "aria-label") || attr(chunk[1], "title") || card.match(/<h[1-4]\b[^>]*>([\s\S]*?)<\/h[1-4]>/i)?.[1] || (photo ? attr(photo.tag, "alt") : ""));
+    const price = priceFromPublicText(clean(card));
+    if (!title || !photo || !price.amount || !price.currency) continue;
+    const item = partialFromRecord({ title, url, image: photo.url, price: price.amount, currency: price.currency, description: title }, marketplace, base);
+    if (item) output.push(item);
+  }
+  return dedupeListings(output.filter(item => item.url && item.image && item.title && Number(item.price) > 0 && (marketplace !== "Grailed" || isCompleteGrailedListing(item))), 120);
+}
+
 function dedupeListings(values: Partial<Listing>[], limit = 40) {
   const output = new Map<string, Partial<Listing>>();
   for (const listing of values) {
-    const key = String(listing.url || listing.id || "").trim();
+    const key = listingIdentity(listing);
     if (!key) continue;
     const previous = output.get(key);
     if (!previous) {
@@ -1304,7 +1405,7 @@ function dedupeListings(values: Partial<Listing>[], limit = 40) {
       ...previous,
       ...listing,
       title: String(listing.title || previous.title || "Untitled listing"),
-      image: marketplaceImage(String(listing.image || previous.image || ""), String(listing.marketplace || previous.marketplace) as Marketplace, key),
+      image: marketplaceImage(String(listing.image || previous.image || ""), String(listing.marketplace || previous.marketplace) as Marketplace, String(listing.url || previous.url || "")),
       price: Number(listing.price) > 0 ? Number(listing.price) : Number(previous.price) || 0,
       description: String(listing.description || previous.description || ""),
     });
@@ -1367,7 +1468,7 @@ async function hydrateListingPages(
         const response = await fetchReadableText(url, signal, { allowReader: false });
         transports.add(response.transport);
         const parsed = dedupeListings(parseResponse(response, marketplace), 12);
-        const detail = parsed.find((item) => String(item.url || "") === url) || parsed[0];
+        const detail = parsed.find((item) => listingIdentity(item) === listingIdentity(listing));
         if (detail) updates.set(url, detail);
       } catch {
         // Search-page data remains usable when a product page blocks hydration.
@@ -1427,6 +1528,77 @@ async function frontendZenMarketCatalogFetch(
   });
 }
 
+// Normal public price-filtered searches provide additional discovery without
+// pretending that page=2 returns the next infinite-scroll batch. Use a separate
+// cursor namespace for these searches and for an explicitly authorized feed.
+const DEPOP_DISCOVERY_BANDS = [[0, 15], [15, 25], [25, 40], [40, 60], [60, 100], [100, 150], [150, 250], [250, 500], [500, 1000], [1000, 100000]] as const;
+async function searchDepopContinuation(query: string, page: number, cursor: string | undefined, seen: Set<string>, signal?: AbortSignal): Promise<FrontendMarketplaceResult> {
+  const sourceUrl = frontendMarketplaceUrls("Depop", query, 0)[0];
+  const diagnostics = { transport: ["frontend-api"], attemptedUrls: [] as string[], readableResponses: 0, readerFallbackUsed: false, hydratedListings: 0 };
+  const reply = (listings: Partial<Listing>[], message: string, hasMore: boolean, nextCursor?: string, status: FrontendMarketplaceResult["status"] = "live", totalResults?: number): FrontendMarketplaceResult => ({ marketplace: "Depop", status, message, sourceUrl, listings, hasMore, nextCursor, retryable: true, diagnostics, totalResults });
+  const fresh = (records: Partial<Listing>[]) => dedupeListings(records.filter(isCompleteDepopListing).filter(item => !seen.has(listingIdentity(item))), 120);
+  if (page === 0 || cursor?.startsWith("provider:")) {
+    try {
+      diagnostics.attemptedUrls.push(sourceUrl);
+      const response = await frontendApiFetchText(sourceUrl, signal, page === 0 ? { mode: "start" } : { mode: "provider", cursor: cursor!.slice(9) });
+      if (!response.ok) throw new Error("Depop returned an unavailable response.");
+      diagnostics.readableResponses++;
+      if (response.recoveryTransport === "depop-authorized-feed") {
+        const data = JSON.parse(response.text) as { items?: Record<string, unknown>[]; next_cursor?: string | null; total?: number };
+        if (!Array.isArray(data.items) || !(data.next_cursor === null || typeof data.next_cursor === "string" && data.next_cursor.length > 0)) throw new Error("Invalid feed continuation response.");
+        const cards = fresh(data.items.filter(item => item.sold !== true && (!item.status || item.status === "STATUS_ONSALE")).map(item => partialFromRecord({ ...item, title: item.title || String(item.description || "").split(/\r?\n/)[0], size: Array.isArray(item.sizes) ? item.sizes[0] : item.size }, "Depop", sourceUrl)).filter(item => item !== null));
+        const token = data.next_cursor === null ? undefined : `provider:${data.next_cursor}`;
+        if (data.next_cursor !== null && token === cursor) return reply(cards, "Authorized feed repeated its cursor; retry the current page.", true, cursor, cards.length ? "live" : "unavailable", data.total);
+        return reply(cards, `Authorized Depop feed: ${cards.length} new products${data.next_cursor === null ? " · end of results" : ""}.`, data.next_cursor !== null, token, "live", data.total);
+      }
+      if (page > 0) throw new Error("Authorized feed unavailable; cannot mix different cursor sources.");
+      const state = parseDepopSearchState(response.text);
+      const parsed = parseResponse(response, "Depop");
+      const complete = parsed.filter(isCompleteDepopListing);
+      const hydrated = complete.length ? { listings: complete, hydrated: 0 } : await hydrateListingPages(parsed, "Depop", signal, { maxCandidates: 8, maxWorkers: 2 });
+      diagnostics.hydratedListings = hydrated.hydrated;
+      const cards = fresh(hydrated.listings);
+      if (cards.length) return reply(cards, `Loaded ${cards.length} Depop products from the public search. Further free discovery uses separate price-filtered searches.`, state.hasMore !== false, "discovery:0", "live", state.totalResults);
+      // Preserve existing first-page recovery for readable product sources.
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return reply([], error instanceof Error ? error.message : "Depop search unavailable.", true, cursor, "unavailable");
+    }
+    return reply([], "No validated Depop products in this response. Retry the search.", true, cursor, "unavailable");
+  }
+  let index = cursor?.startsWith("discovery:") ? Number(cursor.slice(10)) : 0;
+  if (!Number.isInteger(index) || index < 0 || index > DEPOP_DISCOVERY_BANDS.length) index = 0;
+  // Check at most two different public filters per click; retry on transport
+  // errors, but advance past an inspected duplicate-only band.
+  for (let attempts = 0; attempts < 2 && index < DEPOP_DISCOVERY_BANDS.length; attempts++) {
+    const [min, max] = DEPOP_DISCOVERY_BANDS[index];
+    const url = new URL(sourceUrl);
+    url.searchParams.delete("page");
+    url.searchParams.set("priceMin", String(min));
+    url.searchParams.set("priceMax", String(max));
+    diagnostics.attemptedUrls.push(url.toString());
+    try {
+      const response = await frontendApiFetchText(url.toString(), signal, { mode: "discovery" });
+      if (!response.ok) throw new Error("Filtered search unavailable.");
+      diagnostics.readableResponses++;
+      const all = parseResponse(response, "Depop").filter(isCompleteDepopListing);
+      // Refuse a response that demonstrably ignored the requested price filter.
+      if (all.some(item => Number(item.price) < min || Number(item.price) > max)) {
+        index++;
+        continue; // This source ignored the filter; try the next distinct search.
+      }
+      if (!all.length && parseDepopSearchState(response.text).hasMore !== false) return reply([], "Filtered response did not contain validated products or an explicit empty result; retry.", true, `discovery:${index}`, "unavailable");
+      const cards = fresh(all);
+      index++;
+      if (cards.length) return reply(cards, `Additional Depop discovery: ${cards.length} new products in the $${min}–$${max} public price search (not a numbered Depop page).`, index < DEPOP_DISCOVERY_BANDS.length, `discovery:${index}`);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return reply([], error instanceof Error ? error.message : "Filtered search unavailable.", true, `discovery:${index}`, "unavailable");
+    }
+  }
+  return reply([], index < DEPOP_DISCOVERY_BANDS.length ? "No unique products in these price searches (duplicate cards or ignored filters). Continue to check the remaining price bands." : "All configured public price searches checked. True Depop pagination requires an authorized feed.", index < DEPOP_DISCOVERY_BANDS.length, `discovery:${index}`);
+}
+
 export async function searchMarketplaceFrontend(input: {
   marketplace: Marketplace;
   query: string;
@@ -1434,10 +1606,17 @@ export async function searchMarketplaceFrontend(input: {
   mode?: "active" | "sold";
   signal?: AbortSignal;
   scanMode?: "standard" | "all-markets";
+  seenIdentities?: readonly string[];
+  cursor?: string;
 }): Promise<FrontendMarketplaceResult> {
   const { marketplace, query, page = 0, mode = "active", signal, scanMode = "standard" } = input;
+  const seen = new Set(input.seenIdentities ?? []);
+  const isFresh = (item: Partial<Listing>) => !seen.has(listingIdentity(item));
+  const freshFirst = (items: Partial<Listing>[]) => [...items.filter(isFresh), ...items.filter(item => !isFresh(item))];
   const urls = frontendMarketplaceUrls(marketplace, query, page, mode);
   const allMarketsMode = scanMode === "all-markets";
+  const useDepopContinuation = (value: Marketplace): boolean => value === "Depop";
+  if (useDepopContinuation(marketplace)) return searchDepopContinuation(query, page, input.cursor, seen, signal);
   const requestLimit = allMarketsMode
     ? (["Depop", "Mercari Japan", "JDirectItems Auction", "Rakuten", "Rakuten Rakuma"].includes(marketplace) ? 2 : 1)
     : (["Depop", "Mercari Japan", "JDirectItems Auction", "Rakuten", "Rakuten Rakuma"].includes(marketplace) ? 3 : 2);
@@ -1456,7 +1635,9 @@ export async function searchMarketplaceFrontend(input: {
     values.push({ response: zenCatalog, responses: [zenCatalog], listings });
   }
 
-  const hasCatalogCards = values.some((entry) => entry.listings.length > 0);
+  // If a catalog repeats page one, try the existing bounded public-page
+  // alternatives rather than allowing old cards to suppress new candidates.
+  const hasCatalogCards = values.some((entry) => entry.listings.some(isFresh));
   if (!hasCatalogCards) {
     // Run fallback pages sequentially within one marketplace. The outer search
     // still processes several marketplaces together, but this prevents one
@@ -1475,7 +1656,7 @@ export async function searchMarketplaceFrontend(input: {
           } catch { /* preserve the official page response */ }
         }
         values.push({ response, responses, listings });
-        if (listings.length >= 8) break;
+        if (listings.filter(isFresh).length >= 8) break;
       } catch (error) {
         rejected.push(error instanceof Error ? error.message : "Request blocked");
       }
@@ -1488,24 +1669,26 @@ export async function searchMarketplaceFrontend(input: {
     try {
       const algoliaResponse = await frontendGrailedAlgoliaFetch(config, query, page, mode, signal);
       const meta = grailedSearchMeta(algoliaResponse.text);
-      if (!meta.partial) {
+      if (!meta.partial && meta.page === page) {
         grailedSearchCompleted = true;
         grailedReportedResults = meta.total;
         grailedHasMore = meta.hasMore;
       }
-      const listings = algoliaResponse.ok
+      const listings = algoliaResponse.ok && grailedSearchCompleted
         ? grailedAlgoliaListings(algoliaResponse.text, mode, algoliaResponse.url) : [];
-      values.push({ response: algoliaResponse, responses: [algoliaResponse], listings });
+      // A verified index page is authoritative. Generic HTML can repeat page
+      // one; it must not crowd out actual later-page hits before the 40-card cap.
+      if (grailedSearchCompleted) values.length = 0;
+      values.unshift({ response: algoliaResponse, responses: [algoliaResponse], listings });
     } catch {
-      // The bounded public-index attempt completed without a readable payload.
-      // Resolve Grailed to a numeric zero-post state instead of an "unavailable"
-      // marketplace badge; this does not manufacture cards or claim zero matches.
-      grailedSearchCompleted = true;
-      grailedReportedResults = 0;
+      // Distinguish an unavailable index from an actual empty search.
+      grailedSearchCompleted = false;
+      grailedReportedResults = undefined;
     }
   }
 
-  const searchListings = dedupeListings(values.flatMap((entry) => entry.listings));
+  const depopState = marketplace === "Depop" ? values.map(entry => parseDepopSearchState(entry.response.text)).find(state => state.hasMore !== undefined) : undefined;
+  const searchListings = dedupeListings(freshFirst(values.flatMap((entry) => entry.listings)), 120);
   const hydrated = await hydrateListingPages(searchListings, marketplace, signal, {
     // Grailed index candidates are hydrated through their official /listings/
     // pages when the public index omits a usable first product photo.
@@ -1513,10 +1696,10 @@ export async function searchMarketplaceFrontend(input: {
     maxWorkers: allMarketsMode ? 1 : 3,
   });
   const listings = marketplace === "Grailed"
-    ? dedupeListings(hydrated.listings, MARKETPLACE_PAGE_SIZE).filter(isCompleteGrailedListing)
+    ? dedupeListings(freshFirst(hydrated.listings.filter(isCompleteGrailedListing)), MARKETPLACE_PAGE_SIZE)
     : marketplace === "Depop"
-      ? dedupeListings(hydrated.listings, MARKETPLACE_PAGE_SIZE).filter(isCompleteDepopListing)
-      : dedupeListings(hydrated.listings, MARKETPLACE_PAGE_SIZE);
+      ? dedupeListings(freshFirst(hydrated.listings.filter(isCompleteDepopListing)), MARKETPLACE_PAGE_SIZE)
+      : dedupeListings(freshFirst(hydrated.listings.filter(item => Number(item.price) > 0 && item.image && item.title)), 120);
   const transport = [...new Set([
     ...values.flatMap((entry) => entry.responses.map((response) => response.transport)),
     ...hydrated.transports,
@@ -1535,8 +1718,10 @@ export async function searchMarketplaceFrontend(input: {
         : `Loaded ${listings.length} real listing${listings.length === 1 ? "" : "s"} through the frontend marketplace API and official public page sources${readerFallbackUsed ? " with readable-page recovery" : ""}${hydrated.hydrated ? `; enriched ${hydrated.hydrated} product page${hydrated.hydrated === 1 ? "" : "s"}` : ""}.`,
       sourceUrl,
       listings,
-      hasMore: marketplace === "Grailed" ? grailedHasMore : listings.length > 0 && page + 1 < MAX_MARKETPLACE_PAGES,
-      totalResults: reported,
+      hasMore: marketplace === "Grailed" ? grailedHasMore : (depopState?.hasMore ?? true) && page + 1 < MAX_MARKETPLACE_PAGES,
+      nextCursor: depopState?.nextCursor,
+      retryable: marketplace === "Depop",
+      totalResults: depopState?.totalResults ?? reported,
       diagnostics: {
         transport,
         attemptedUrls: urls,
@@ -1558,7 +1743,7 @@ export async function searchMarketplaceFrontend(input: {
         : "0 Grailed posts matched this search.",
       sourceUrl,
       listings: [],
-      hasMore: false,
+      hasMore: grailedHasMore,
       totalResults: reported,
       diagnostics: {
         transport, attemptedUrls: urls, readableResponses: values.length, readerFallbackUsed,
@@ -1570,12 +1755,12 @@ export async function searchMarketplaceFrontend(input: {
   if (marketplace === "Grailed") {
     return {
       marketplace,
-      status: "live",
-      message: "0 Grailed posts loaded after the bounded public page and listing-index checks. Retry the search or open the live Grailed link; no placeholder cards were created.",
+      status: "unavailable",
+      message: "No Grailed posts loaded after the bounded public page and listing-index checks. Retry the search or open the live Grailed link; no placeholder cards were created.",
       sourceUrl,
       listings: [],
       hasMore: false,
-      totalResults: 0,
+      totalResults: undefined,
       diagnostics: {
         transport,
         attemptedUrls: urls,
@@ -1800,4 +1985,18 @@ export async function searchAiWebFrontend(input: {
     discoveryMode: "bounded frontend API + official-page parsing + readable/indexed fallbacks",
     targetedSecondhandSources: targets.map((target) => target.name),
   };
+}
+
+/** Unified server search. The main browse screen uses this instead of raw HTML relay. */
+export async function searchMarketplaceApi(input: Parameters<typeof searchMarketplaceFrontend>[0]): Promise<FrontendMarketplaceResult> {
+  const { marketplace, query, page = 0, cursor, signal, seenIdentities = [] } = input;
+  const response = await fetch("/api/market-search", {
+    method: "POST", credentials: "same-origin", cache: "no-store", signal,
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({ query, markets: [marketplace], page: page + 1, cursors: cursor ? { [marketplace]: cursor } : {}, seen: { [marketplace]: [...new Set(seenIdentities)].slice(-1200) } }),
+  });
+  const data = await response.json() as { sources?: FrontendMarketplaceResult[]; error?: string };
+  const result = data.sources?.find(entry => entry.marketplace === marketplace);
+  if (!result || !Array.isArray(result.listings)) throw new Error(data.error || `Marketplace API HTTP ${response.status}`);
+  return result;
 }

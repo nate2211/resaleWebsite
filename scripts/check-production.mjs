@@ -55,6 +55,16 @@ if (health.marketplaceRequests !== "frontend-api-depop-live-page-priority"
   throw new Error("The deployed version is not using the frontend marketplace API recovery flow.");
 }
 
+const marketApi = await read("/api/market-search");
+const marketMeta = JSON.parse(marketApi.text);
+if (!marketApi.response.ok || marketMeta.version !== "3.2.0" || marketMeta.service !== "scrapewebsite-marketplace-proxy" || marketMeta.markets?.length !== 8) throw new Error("Unified marketplace API is not deployed.");
+const badMarket = await post("/api/market-search", {query:"supreme",markets:["unknown"]});
+if (badMarket.response.status !== 400) throw new Error("Unified marketplace validation failed.");
+const marketProbe = await post("/api/market-search", {query:"supreme t-shirt",markets:["Depop"],page:1}, 45000);
+const marketPayload = JSON.parse(marketProbe.text);
+if (![200,503].includes(marketProbe.response.status) || !Array.isArray(marketPayload.sources) || marketPayload.sources.length !== 1 || !Array.isArray(marketPayload.results)) throw new Error("Unified marketplace response contract failed.");
+console.log("Unified marketplace API", JSON.stringify({version:marketMeta.version,state:marketPayload.state,count:marketPayload.count,hasMore:marketPayload.hasMore,outcome:marketPayload.sources[0].outcome}));
+
 const source = "https://www.depop.com/search/?q=supreme&page=1";
 const relayResult = await read(`/api/listings?source=${encodeURIComponent(source)}`);
 if (!relayResult.response.ok) {

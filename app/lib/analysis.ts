@@ -157,8 +157,8 @@ export const MARKETPLACE_INFO: Record<
     feeSummary: "$2.95 below $15; 20% at $15+",
   },
   "Mercari Japan": {
-    color: "#ff3158", tint: "#fff0f4", home: "https://zenmarket.jp/en/mercari.aspx",
-    search: (query) => `https://zenmarket.jp/en/search.aspx?q=${zenMarketQuery(query)}&p=1&searchMode=custom&stores=27`,
+    color: "#ff3158", tint: "#fff0f4", home: "https://jp.mercari.com/",
+    search: (query) => `https://jp.mercari.com/search?keyword=${encodeURIComponent(query)}`,
     feeSummary: "Japan source; landed-cost estimator includes shipping, FX, and customs reserve",
     sourcingOnly: true, origin: "Japan",
   },

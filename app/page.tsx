@@ -28,6 +28,7 @@ import {
   type Opportunity,
   type TargetMarketplace,
 } from "./lib/analysis";
+import { browseMarketStreams, browseResultWindow, newListingKeys, listingIdentity, newBrowseStreams, planBrowseQueries, uniqueBrowseListings, type BrowseDepth, type BrowseStream } from "./lib/market-browse";
 import { RETAILER_KNOWLEDGE, type AuthenticityReport } from "./lib/authenticity";
 import type { EngagementReport } from "./lib/engagement";
 import { APPAREL_TYPES, inferApparelType, type ApparelFilter } from "./lib/apparel";
@@ -35,6 +36,7 @@ import type { WatchStatusReport, WatchListingState } from "./lib/watch-status";
 import {
   searchAiWebFrontend,
   searchMarketplaceFrontend,
+  searchMarketplaceApi,
 } from "./lib/frontend-marketplaces";
 import {
   applyModelListingReview,
@@ -2996,6 +2998,15 @@ function BrowseView({
   const requestAbortController = useRef<AbortController | null>(null);
   const liveStateRef = useRef<LiveState[]>([]);
   const pageRef = useRef(0);
+  const browseStreams = useRef(new Map<Marketplace, BrowseStream[]>());
+  const [browseDepth, setBrowseDepth] = useState<BrowseDepth>("smart");
+  const [cardLimit, setCardLimit] = useState(96);
+  const [latestKeys, setLatestKeys] = useState<string[]>([]);
+  const [resultScope, setResultScope] = useState<"all" | "latest">("all");
+  const [roundNotice, setRoundNotice] = useState("");
+  const resultsHeading = useRef<HTMLDivElement | null>(null);
+  const revealNextRound = useRef(false);
+  const [scanProgress, setScanProgress] = useState("");
   const handledSearchRequest = useRef(0);
   const previousModelReady = useRef(modelReady);
   const [liveState, setLiveState] = useState<LiveState[]>(
@@ -3151,7 +3162,22 @@ function BrowseView({
     modelReady, modelReviews,
   ]);
 
+  const resultWindow = useMemo(() => browseResultWindow(visibleLiveListings, latestKeys, resultScope, cardLimit),
+    [visibleLiveListings, latestKeys, resultScope, cardLimit]);
+  useEffect(() => {
+    if (!loading && revealNextRound.current) {
+      revealNextRound.current = false;
+      resultsHeading.current?.scrollIntoView({ block: "start", behavior: "auto" });
+    }
+  }, [loading, page]);
+
   function invalidateLivePagination() {
+    requestGeneration.current += 1;
+    requestAbortController.current?.abort();
+    browseStreams.current.clear();
+    setRoundNotice("");
+    setLatestKeys([]);
+    setResultScope("all");
     pageRef.current = 0;
     setPage(0);
     setLiveState((current) => {
@@ -3187,6 +3213,9 @@ function BrowseView({
     requestInFlight.current = false;
     setLoading(false);
     setInternationalMarketsOpen(false);
+    setLatestKeys([]);
+    setResultScope("all");
+    setRoundNotice("");
     setAiWebSearchSelected(false);
     setMarketSelectionMessage("");
     setWebSearchListings([]);
@@ -3272,7 +3301,8 @@ function BrowseView({
 
     const currentLiveState = liveStateRef.current.length ? liveStateRef.current : liveState;
     const includeAiSearch = !loadMore && internationalMarketsOpen && (aiWebSearchSelected || forceAiSearch);
-    const requestedSelections = new Set<Marketplace>(selectedMarkets);
+    // Continuations use the original run's streams, including forced Rakuten.
+    const requestedSelections = new Set<Marketplace>(loadMore ? [...browseStreams.current.keys()] : selectedMarkets);
     // Every AI web run is a combined scan: keep every selected source and
     // always include Rakuten through ZenMarket in the same parallel request batch.
     if (!loadMore && internationalMarketsOpen && (forceRakuten || includeAiSearch)) {
@@ -3286,7 +3316,7 @@ function BrowseView({
         entry.marketplace === marketplace && entry.hasMore))),
     );
     if (!requestMarkets.length && !includeAiSearch) {
-      setMarketSelectionMessage("Select at least one marketplace before loading listings.");
+      setMarketSelectionMessage(loadMore ? "No marketplace streams remain. Start a new search to browse again." : "Select at least one marketplace before loading listings.");
       return;
     }
     setMarketSelectionMessage("");
@@ -3298,11 +3328,18 @@ function BrowseView({
     if (includeAiSearch) webSearchAbortController.current = controller;
     const requestedPage = loadMore ? pageRef.current + 1 : 0;
     if (!loadMore) {
+      browseStreams.current.clear();
+      setCardLimit(96);
+      setResultScope("all");
+      setLatestKeys([]);
       pageRef.current = 0;
       setPage(0);
       setArticleFilter(category);
     }
     setLoading(true);
+    setRoundNotice("");
+    let completedPages = 0;
+    setScanProgress("Starting marketplace search streams…");
 
     if (includeAiSearch) {
       setWebSearchState("loading");
@@ -3314,82 +3351,40 @@ function BrowseView({
       ...entry,
       status: requestMarkets.includes(entry.marketplace) ? "loading" : "idle",
       message: requestMarkets.includes(entry.marketplace)
-        ? "Requesting marketplace results through the frontend API…"
+        ? "Requesting normalized marketplace products through the unified server API…"
         : "Not selected for this scan.",
     })));
 
     try {
+      const pendingStreams = new Map<Marketplace, BrowseStream[]>();
       const allMarketsMode = requestMarkets.length >= 6;
       const selectedResponsesPromise = settleInBatches(requestMarkets, allMarketsMode ? 2 : 3, async (marketplace) => {
-        const literalQuery = query.trim() || (category === "All clothing" ? "clothing" : category);
-        const queries = [...new Set(
-          (allMarketsMode ? [literalQuery] : [literalQuery, ...aiSearchQueries])
-            .map((value) => value.trim())
-            .filter(Boolean),
-        )].slice(0, allMarketsMode ? 1 : 4);
-
-        const attempts = await settleInBatches(queries, allMarketsMode ? 1 : 2, async (plannedQuery) => {
-          return searchMarketplaceFrontend({
-            marketplace,
-            query: [plannedQuery, category === "All clothing" ? "" : category].filter(Boolean).join(" "),
-            page: requestedPage,
-            signal: controller.signal,
-            scanMode: allMarketsMode ? "all-markets" : "standard",
-          });
-        });
-
-        const values: Awaited<ReturnType<typeof searchMarketplaceFrontend>>[] = attempts.flatMap((attempt) =>
-          attempt.status === "fulfilled" ? [attempt.value] : [],
-        );
-        const failures = attempts.flatMap((attempt) =>
-          attempt.status === "rejected" ? [requestErrorMessage(attempt.reason, "Marketplace request failed.")] : [],
-        );
-
-        if (!values.length) {
-          return {
-            marketplace,
-            status: "error" as const,
-            message: failures[0] || "Marketplace discovery could not be reached.",
-            sourceUrl: MARKETPLACE_INFO[marketplace].search(query || category),
-            listings: [] as Partial<Listing>[],
-            hasMore: false,
-          };
-        }
-
-        const first = values[0];
-        const mergedListings = [...new Map(values
-          .flatMap((entry) => Array.isArray(entry.listings) ? entry.listings : [])
-          .filter((listing): listing is Partial<Listing> => Boolean(listing) && typeof listing === "object")
-          .map((listing, index) => [String(listing.url || listing.id || `${marketplace}-${requestedPage}-${index}`), listing]))
-          .values()].slice(0, 40);
-        const totals = values.map((entry) => Number(entry.totalResults)).filter((value) => Number.isFinite(value) && value >= 0);
-        const reportedTotal = totals.length ? Math.max(...totals) : undefined;
-        const hasCompletedCount = values.some((entry) => entry.status === "live" && entry.totalResults !== undefined);
-        const status = mergedListings.length
-          ? "live" as const
-          : hasCompletedCount
-            ? "live" as const
-            : values.some((entry) => entry.status === "unavailable")
-              ? "unavailable" as const
-              : first.status ?? "live";
-        const message = mergedListings.length
-          ? marketplace === "Grailed" && reportedTotal !== undefined
-            ? `${mergedListings.length} Grailed post${mergedListings.length === 1 ? "" : "s"} loaded on page ${requestedPage + 1} · ${reportedTotal} matching posts available.`
-            : first.message || `${mergedListings.length} listing${mergedListings.length === 1 ? "" : "s"} loaded.`
-          : hasCompletedCount && marketplace === "Grailed"
-            ? `${reportedTotal ?? 0} Grailed post${reportedTotal === 1 ? "" : "s"} found for this search.`
-            : failures.length
-              ? `${first.message || "No readable listings returned."} ${failures.length} query request${failures.length === 1 ? "" : "s"} failed.`
-              : first.message || "No readable listings returned.";
-
+        const queries = planBrowseQueries(marketplace, query, category, browseDepth, aiSearchQueries);
+        const streams = loadMore ? browseStreams.current.get(marketplace) ?? newBrowseStreams(queries) : newBrowseStreams(queries);
+        const globallySeen = new Set(loadMore ? (currentLiveState.find(entry => entry.marketplace === marketplace)?.listings || []).map(listingIdentity) : []);
+        const scan = await browseMarketStreams(streams, "quick", async (plannedQuery, nextPage, seen, cursor) => {
+          try {
+            const result = await searchMarketplaceApi({ marketplace, query: plannedQuery, page: nextPage, seenIdentities: [...new Set([...seen, ...globallySeen])], cursor, signal: controller.signal, scanMode: allMarketsMode ? "all-markets" : "standard" });
+            for (const item of result.listings) globallySeen.add(listingIdentity(item));
+            return result;
+          }
+          finally {
+            completedPages++;
+            if (!controller.signal.aborted && generation === requestGeneration.current) setScanProgress(`${completedPages} page requests completed · ${marketplace} · ${plannedQuery} · page ${nextPage + 1}`);
+          }
+        }, controller.signal, marketplace === "Mercari Japan" ? { maxPages: 90, maxSeen: 10800 } : undefined);
+        if (generation === requestGeneration.current && !controller.signal.aborted) pendingStreams.set(marketplace, scan.streams);
+        const mergedListings = scan.listings.filter(item => Number(item.price) > 0 && item.title && item.image);
+        const live = scan.pages.some(entry => entry.status === "live");
+        const errors = scan.pages.filter(entry => entry.status !== "live").length;
         return {
           marketplace,
-          status,
-          message,
-          sourceUrl: first.sourceUrl ?? MARKETPLACE_INFO[marketplace].search(query || category),
+          status: mergedListings.length || live ? "live" as const : "unavailable" as const,
+          message: `${mergedListings.length} unique priced listings · ${scan.attempted} page requests · ${streams.length} search streams${errors ? ` · ${errors} unavailable: ${scan.pages.filter(entry => entry.status !== "live").map(entry => entry.message).join("; ")}` : ""}${scan.hasMore ? " · more to browse" : " · streams exhausted"}. ${scan.pages.map(entry => entry.message).join(" ")}`,
+          sourceUrl: scan.pages.find(entry => entry.sourceUrl)?.sourceUrl || MARKETPLACE_INFO[marketplace].search(query || category),
           listings: mergedListings,
-          hasMore: values.some((entry) => Boolean(entry.hasMore)),
-          totalResults: reportedTotal,
+          hasMore: scan.hasMore,
+          totalResults: scan.pages.reduce<number | undefined>((total, item) => item.totalResults === undefined ? total : Math.max(total ?? 0, item.totalResults), undefined),
         };
       }).then((attempts) => attempts.map((attempt, index) => {
         if (attempt.status === "fulfilled") return attempt.value;
@@ -3400,7 +3395,7 @@ function BrowseView({
           message: requestErrorMessage(attempt.reason, `${marketplace} marketplace request failed.`),
           sourceUrl: MARKETPLACE_INFO[marketplace].search(query || category),
           listings: [] as Partial<Listing>[],
-          hasMore: false,
+          hasMore: loadMore && Boolean(browseStreams.current.get(marketplace)?.some(stream => !stream.done)),
         };
       }));
 
@@ -3460,7 +3455,17 @@ function BrowseView({
       // Map preserves first-seen order: existing listings stay in place and each
       // newly discovered URL is appended after the current result set.
       const raw = [...previous, ...incoming].filter(isRealGrailedCardData);
-      const unique = [...new Map(raw.map((item) => [String(item.url || item.id), item])).values()];
+      const unique = uniqueBrowseListings(raw);
+      const candidateTokens = new Map(unique.map(item => [item, tokens({ title: String(item.title || ""), brand: String(item.brand || "") })]));
+      const candidateGroups = new Map(MARKETPLACES.map(market => [market, new Map<string, Partial<Listing>[]>()]));
+      for (const candidate of unique) {
+        const index = candidateGroups.get(candidate.marketplace as Marketplace);
+        if (!index) continue;
+        for (const token of candidateTokens.get(candidate) ?? []) {
+          const bucket = index.get(token) ?? [];
+          bucket.push(candidate); index.set(token, bucket);
+        }
+      }
       const enriched = unique.map((item) => {
         const marketplace = MARKETPLACES.includes(item.marketplace as Marketplace)
           ? item.marketplace as Marketplace
@@ -3469,26 +3474,18 @@ function BrowseView({
         const itemBrand = String(item.brand || "");
         const compPrices = emptyCompMap();
         const comparableListings = Object.fromEntries(MARKETPLACES.map((target) => {
-          const matches = unique
-            .filter((candidate) =>
-              candidate.marketplace === target &&
-              candidate.url !== item.url &&
-              similarity(
-                { title: itemTitle, brand: itemBrand },
-                { title: String(candidate.title || ""), brand: String(candidate.brand || "") },
-              ) >= 0.34,
-            )
-            .sort((a, b) =>
-              similarity(
-                { title: itemTitle, brand: itemBrand },
-                { title: String(b.title || ""), brand: String(b.brand || "") },
-              ) -
-              similarity(
-                { title: itemTitle, brand: itemBrand },
-                { title: String(a.title || ""), brand: String(a.brand || "") },
-              ),
-            )
-            .slice(0, 12);
+          const ownTokens = candidateTokens.get(item) ?? new Set<string>();
+          const index = candidateGroups.get(target);
+          const pool = new Set<Partial<Listing>>();
+          for (const token of ownTokens) for (const candidate of index?.get(token) ?? []) if (candidate !== item) pool.add(candidate);
+          const matches = [...pool]
+            .map(candidate => {
+              const other = candidateTokens.get(candidate) ?? new Set<string>();
+              let shared = 0;
+              for (const token of ownTokens) if (other.has(token)) shared++;
+              return { candidate, score: shared / Math.max(1, Math.min(ownTokens.size, other.size)) };
+            }).filter(entry => entry.score >= 0.34)
+            .sort((a, b) => b.score - a.score).slice(0, 12).map(entry => entry.candidate);
           compPrices[target] = matches.map((candidate) => Number(candidate.price))
             .filter((price) => Number.isFinite(price) && price > 0);
           return [target, matches.map((candidate) => ({
@@ -3515,6 +3512,8 @@ function BrowseView({
           sellerSales: Number(item.sellerSales) || 0,
           likes: Number(item.likes) || 0,
           ageDays: Number(item.ageDays) || 0,
+          listedAt: item.listedAt,
+          dateSource: item.dateSource,
           engagement: item.engagement,
           image: String(item.image || FALLBACK_IMAGE),
           description: String(item.description || "Live public listing. Verify all details on the source marketplace."),
@@ -3548,20 +3547,20 @@ function BrowseView({
           };
         }
 
-        const previousUrls = new Set((existing?.listings ?? []).map((listing) => listing.url));
-        const addedCount = listings.filter((listing) => !previousUrls.has(listing.url)).length;
+        const previousUrls = new Set((existing?.listings ?? []).map(listingIdentity));
+        const addedCount = listings.filter((listing) => !previousUrls.has(listingIdentity(listing))).length;
         if (loadMore && (existing?.listings.length ?? 0) > 0) {
           const preservedMessage = response.status === "error"
             ? `Kept ${listings.length} loaded listing${listings.length === 1 ? "" : "s"}. ${response.message}`
             : addedCount > 0
-              ? `Appended ${addedCount} new listing${addedCount === 1 ? "" : "s"}; ${listings.length} total loaded.`
-              : `No additional unique listings were found on page ${requestedPage + 1}.`;
+              ? `Appended ${addedCount} new listing${addedCount === 1 ? "" : "s"}; ${listings.length} total loaded. ${response.message}`
+              : `No additional unique listings this round. ${response.message}`;
           return {
             ...response,
             status: listings.length ? "live" : response.status,
             message: preservedMessage,
             listings,
-            hasMore: Boolean(response.hasMore) && addedCount > 0,
+            hasMore: Boolean(response.hasMore),
             totalResults: marketplace === "Grailed"
               ? Math.max(existing?.totalResults ?? 0, response.totalResults ?? 0)
               : Math.max(existing?.totalResults ?? 0, response.totalResults ?? 0) || undefined,
@@ -3570,6 +3569,7 @@ function BrowseView({
 
         return { ...response, listings };
       });
+      for (const [market, streams] of pendingStreams) browseStreams.current.set(market, streams);
       liveStateRef.current = nextLiveState;
       setLiveState(nextLiveState);
       const nextWebListings = aiSearchResult
@@ -3582,8 +3582,26 @@ function BrowseView({
       } else if (!aiWebSearchSelected && !loadMore) {
         setWebSearchListings([]);
       }
-      pageRef.current = requestedPage;
-      setPage(requestedPage);
+      const newlyLoaded = newListingKeys(loadMore ? [...previous, ...webSearchListings] : [], [...enriched, ...nextWebListings]);
+      if (loadMore) {
+        setLatestKeys(newlyLoaded);
+        // Show the actual new round, not the first 96 cards from the old list.
+        // If there is no new content, retain the accumulated cards instead.
+        setResultScope(newlyLoaded.length ? "latest" : "all");
+        setCardLimit(limit => newlyLoaded.length ? 96 : limit);
+        setRoundNotice(newlyLoaded.length
+          ? `Round ${requestedPage + 1}: ${newlyLoaded.length} new unique listings loaded. Previous listings are retained under All loaded.`
+          : `Round ${requestedPage + 1}: no new unique listings. Sources returned duplicates, no readable cards, or unavailable responses.${nextLiveState.some(entry => entry.hasMore) ? " Retry is available." : " No additional configured browse steps remain; the marketplace may still have other listings."}${selectedResponses.filter(entry => entry.status !== "live").map(entry => ` ${entry.marketplace}: ${entry.message}`).join("")}`);
+        revealNextRound.current = true;
+      } else {
+        setLatestKeys(newlyLoaded);
+        setResultScope("all");
+        setRoundNotice(`${newlyLoaded.length} unique listings loaded in round 1.`);
+      }
+      if (!loadMore || newlyLoaded.length) {
+        pageRef.current = requestedPage;
+        setPage(requestedPage);
+      }
       onLiveResults([...enriched, ...nextWebListings]);
       onMemory("search_results", {
         generatedQueries: aiSearchQueries.length ? aiSearchQueries : [query.trim()],
@@ -3611,9 +3629,11 @@ function BrowseView({
     } catch (error) {
       if (controller.signal.aborted || generation !== requestGeneration.current) return;
       const message = requestErrorMessage(error, "The selected marketplace scan failed.");
+      setRoundNotice(message + (loadMore ? " Previously loaded cards were retained; retry the next page." : ""));
+      if (loadMore) revealNextRound.current = true;
       setLiveState((current) => current.map((entry) =>
         requestMarkets.includes(entry.marketplace)
-          ? { ...entry, status: "error", message, listings: loadMore ? entry.listings : [], hasMore: false }
+          ? { ...entry, status: "error", message, listings: loadMore ? entry.listings : [], hasMore: loadMore && entry.hasMore }
           : entry,
       ));
       if (includeAiSearch) {
@@ -3648,6 +3668,7 @@ function BrowseView({
 
   function toggleMarketplace(marketplace: Marketplace) {
     setMarketSelectionMessage("");
+    invalidateLivePagination();
     setSelectedMarkets(
       selectedMarkets.includes(marketplace)
         ? selectedMarkets.filter((item) => item !== marketplace)
@@ -3755,10 +3776,19 @@ function BrowseView({
             {APPAREL_TYPES.map((value) => <option key={value}>{value}</option>)}
           </select>
         </label>
+        <label className="category-field">
+          <span>Browse depth</span>
+          <select value={browseDepth} onChange={event => { setBrowseDepth(event.target.value as BrowseDepth); invalidateLivePagination(); }} disabled={loading}>
+            <option value="quick">Quick · 1 search stream</option>
+            <option value="smart">Smart · up to 2 search streams / market</option>
+            <option value="deep">Deep · up to 3 search streams / market</option>
+          </select>
+        </label>
         <button type="button" className="primary-button live-load-button"
           onClick={() => { void loadRealListings(false); }} disabled={loading}>
           {loading ? "Searching selected markets…" : "Load real listings"}
         </button>
+        {loading && <p className="market-selection-warning" role="status">{scanProgress} <button type="button" className="secondary-button" onClick={() => { requestGeneration.current += 1; requestAbortController.current?.abort(); setLiveState(current => current.map(entry => entry.status === "loading" ? { ...entry, status: entry.listings.length ? "live" : "idle", message: "Scan cancelled; existing results retained." } : entry)); }}>Cancel scan</button></p>}
         {!hasSelectedRequestMarkets && (
           <p className="market-selection-warning" role="status">
             Select at least one marketplace before loading listings.
@@ -3786,6 +3816,7 @@ function BrowseView({
               type="button"
               className="secondary-button"
               onClick={() => {
+                invalidateLivePagination();
                 setSelectedMarkets([...MARKETPLACES]);
                 setInternationalSection(true);
                 setMarketSelectionMessage("All supported marketplaces are selected. The scan will use bounded concurrency.");
@@ -3797,6 +3828,7 @@ function BrowseView({
               type="button"
               className="secondary-button"
               onClick={() => {
+                invalidateLivePagination();
                 setSelectedMarkets([]);
                 setAiWebSearchSelected(false);
                 setMarketSelectionMessage("Marketplace selection cleared.");
@@ -3832,7 +3864,7 @@ function BrowseView({
         >
           <span>
             <strong>International Markets</strong>
-            <small>Five international sources plus AI Search. Official page-source requests use a bounded relay and all parsing happens in your browser.</small>
+            <small>Five international sources plus AI Search. Marketplace requests and product parsing run through the unified server API. Each market retains its own continuation.</small>
           </span>
           <b aria-hidden="true">{internationalMarketsOpen ? "−" : "+"}</b>
         </button>
@@ -3879,7 +3911,7 @@ function BrowseView({
                     Include
                   </label>
                 </div>
-                <p>Search public secondhand listings through the bounded frontend marketplace API. Depop uses exact search, brand/theme, readable-page, indexed product-link, and bounded product-page recovery without a browser extension.</p>
+                <p>Search public secondhand listings through the unified server marketplace API. Depop uses server-side continuation when an authorized feed is configured; otherwise Next Page checks separate public price-filtered searches for additional unique products. No browser extension is required.</p>
                 <label className="ai-market-search-field">
                   <span aria-hidden="true">⌕</span>
                   <input
@@ -3919,16 +3951,25 @@ function BrowseView({
         )}
       </section>
 
-      {allLiveListings.length > 0 && (
+      {(allLiveListings.length > 0 || roundNotice || liveState.some(entry => entry.hasMore)) && (
         <section className="panel live-results-panel">
-          <div className="panel-heading">
+          <div className="panel-heading" ref={resultsHeading}>
             <div>
               <p className="panel-kicker">Automatic cross-market scan</p>
               <h2>Real listings and matched comparables</h2>
             </div>
             <span className="muted-label">
-              {visibleLiveListings.length} shown · {allLiveListings.length} loaded
+              {resultWindow.cards.length} shown · {resultWindow.total} in view · {allLiveListings.length} loaded
             </span>
+          </div>
+          <div className="browse-round-controls">
+            <div role="group" aria-label="Result scope" className="browse-round-buttons">
+              <button type="button" className="secondary-button" aria-pressed={resultScope === "all"} onClick={() => { setResultScope("all"); setCardLimit(96); }}>All loaded ({allLiveListings.length})</button>
+              <button type="button" className="secondary-button" aria-pressed={resultScope === "latest"} onClick={() => { setResultScope("latest"); setCardLimit(96); }}>Latest round ({resultWindow.latest.length} matching)</button>
+              <button type="button" className="primary-button" onClick={() => { void loadRealListings(true); }} disabled={loading || !liveState.some(entry => entry.hasMore)}>{loading ? "Loading next page…" : liveState.some(entry => entry.hasMore) ? "Load next page / retry" : "No further pages available"}</button>
+            </div>
+            {roundNotice && <p role="status" className="browse-round-notice">{roundNotice}</p>}
+            {latestKeys.length > 0 && resultWindow.latest.length < latestKeys.length && <p className="browse-round-notice">{latestKeys.length - resultWindow.latest.length} new listings are hidden by current filters. <button type="button" className="secondary-button" onClick={resetLiveFilters}>Reset filters</button></p>}
           </div>
           <div className="live-filter-bar">
             <label>
@@ -4007,7 +4048,7 @@ function BrowseView({
             </button>
           </div>
           <div className="listing-card-grid live-card-grid">
-            {visibleLiveListings.map((listing) => {
+            {resultWindow.cards.map((listing) => {
               const opportunity = applyModelListingReview(
                 applyAiValuation(analyzeListing(listing), sitePrompt, siteAiMultiplier),
                 modelReviews[listing.id],
@@ -4038,17 +4079,18 @@ function BrowseView({
               );
             })}
           </div>
-          {visibleLiveListings.length === 0 && (
+          {resultWindow.total === 0 && (
             <div className="live-empty-state">
-              <strong>No loaded listings match these filters.</strong>
+              <strong>{resultScope === "latest" && !latestKeys.length ? "No new unique listings in the latest round." : "No listings in this view match these filters."}</strong>
               <button type="button" onClick={resetLiveFilters}>Clear filters</button>
             </div>
           )}
-          {liveState.some((entry) => entry.hasMore) && (
+          {resultWindow.total > cardLimit && <div className="load-more-row"><button type="button" className="secondary-button" onClick={() => setCardLimit(limit => limit + 96)}>Show more cards in this view ({resultWindow.cards.length} / {resultWindow.total})</button></div>}
+          {(
             <div className="load-more-row">
               <button type="button" className="secondary-button"
-                onClick={() => { void loadRealListings(true); }} disabled={loading || page >= 19}>
-                {loading ? "Loading and appending…" : `Load more listings · next page ${page + 2}`}
+                onClick={() => { void loadRealListings(true); }} disabled={loading || !liveState.some(entry => entry.hasMore)}>
+                {loading ? "Loading and appending…" : liveState.some(entry => entry.hasMore) ? `Load next page / retry · round ${page + 2}` : "No further pages available"}
               </button>
             </div>
           )}

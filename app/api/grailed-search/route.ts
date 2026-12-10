@@ -252,7 +252,8 @@ function sanitizeGrailedPayload(text: string, mode: "active" | "sold", query: st
   const nbPages = Math.max(0, Number(payload.nbPages) || 0);
   const validatedPosts = hits.length;
   const validatedTotal = page * GRAILED_PAGE_SIZE + validatedPosts;
-  const hasMore = validatedPosts > 0 && page + 1 < nbPages;
+  // A page can contain only stale or incomplete hits while later pages remain.
+  const hasMore = rawHits.length > 0 && page + 1 < nbPages;
 
   return JSON.stringify({
     ...payload,
