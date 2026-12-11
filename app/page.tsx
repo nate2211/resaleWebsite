@@ -31,6 +31,7 @@ import {
 import { browseMarketStreams, browseResultWindow, newListingKeys, listingIdentity, newBrowseStreams, planBrowseQueries, uniqueBrowseListings, type BrowseDepth, type BrowseStream } from "./lib/market-browse";
 import { RETAILER_KNOWLEDGE, type AuthenticityReport } from "./lib/authenticity";
 import type { EngagementReport } from "./lib/engagement";
+import { listingImageCandidates } from "./lib/listing-images";
 import { APPAREL_TYPES, inferApparelType, type ApparelFilter } from "./lib/apparel";
 import type { WatchStatusReport, WatchListingState } from "./lib/watch-status";
 import {
@@ -487,26 +488,17 @@ function listingDateLabel(listing: Listing) {
   }).format(new Date(timestamp));
 }
 
-function ProductImage({
-  listing,
-  className = "",
-}: {
-  listing: Listing;
-  className?: string;
-}) {
-  return (
-    <img
-      className={`product-image ${className}`}
-      src={listingImageSource(listing)}
-      alt={listing.title}
-      loading="lazy"
-      decoding="async"
-      referrerPolicy="no-referrer"
-      onError={(event) => {
-        event.currentTarget.src = FALLBACK_IMAGE;
-      }}
-    />
-  );
+function ProductImage({ listing, className = "" }: { listing: Listing; className?: string }) {
+  const candidates = listingImageCandidates(listingImageSource(listing), listing.marketplace);
+  return <ProductImageAttempt key={`${listing.id}:${candidates.join("|")}`} candidates={candidates} title={listing.title} className={className} />;
+}
+
+function ProductImageAttempt({ candidates, title, className }: { candidates: string[]; title: string; className: string }) {
+  const [attempt, setAttempt] = useState(0);
+  const src = candidates[Math.min(attempt, candidates.length - 1)] || FALLBACK_IMAGE;
+  return <img className={`product-image ${className}`} src={src} alt={title}
+    loading="lazy" decoding="async" referrerPolicy="no-referrer"
+    onError={() => setAttempt(current => Math.min(current + 1, candidates.length - 1))} />;
 }
 
 export default function Home() {

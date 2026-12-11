@@ -69,17 +69,29 @@ export async function GET(request: Request) {
       return Response.json({ error: `Image host returned ${upstream.status}.` }, { status: 502 });
     }
     const contentType = upstream.headers.get("content-type") || "";
-    if (!contentType.startsWith("image/")) {
+    if (!/^image\/(?:jpeg|png|webp|avif|gif|bmp|x-icon)(?:\s*;|$)/i.test(contentType)) {
       return Response.json({ error: "The upstream resource was not an image." }, { status: 415 });
     }
     const declaredLength = Number(upstream.headers.get("content-length") || "0");
     if (declaredLength > MAX_IMAGE_BYTES) {
       return Response.json({ error: "The image is too large for visual comparison." }, { status: 413 });
     }
-    const bytes = await upstream.arrayBuffer();
-    if (bytes.byteLength > MAX_IMAGE_BYTES) {
-      return Response.json({ error: "The image is too large for visual comparison." }, { status: 413 });
-    }
+    if (!upstream.body) return Response.json({ error: "Empty image response." }, { status: 502 });
+    const reader = upstream.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      while (true) {
+        const {done,value} = await reader.read();
+        if(done) break;
+        size += value.byteLength;
+        if(size > MAX_IMAGE_BYTES) return Response.json({error:"The image is too large for visual comparison."},{status:413});
+        chunks.push(value);
+      }
+    } finally { await reader.cancel().catch(()=>{}); reader.releaseLock(); }
+    if(!size) return Response.json({error:"Empty image response."},{status:502});
+    const bytes = new Uint8Array(size);
+    let offset = 0; for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength;}
     return new Response(bytes, {
       status: 200,
       headers: {
